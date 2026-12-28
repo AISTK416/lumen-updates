@@ -1,0 +1,65 @@
+name: cloud-bug-sync-check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Check cloud sync path
+        env:
+          GITEE_ISSUE_TOKEN: ${{ secrets.GITEE_ISSUE_TOKEN }}
+          MANTLE_KEY: ${{ secrets.MANTLE_KEY }}
+        run: |
+          set -u
+          status=0
+          echo "=== Gitee ==="
+          page_code=$(curl -sS -L --max-time 30 -o /dev/null -w "%{http_code}" https://gitee.com/ || true)
+          echo "gitee_page_http=${page_code}"
+          gitee_code=$(curl -sS --max-time 45 -X POST "https://gitee.com/api/v5/repos/skeeio/issues" --data-urlencode "access_token=${GITEE_ISSUE_TOKEN}" --data-urlencode "repo=lumen" --data-urlencode "title=云端链路测试 $(date -u +%Y%m%dT%H%M%SZ)" --data-urlencode "body=GitHub Actions runner 自动创建，用于验证云端上报通道，不是用户报告。" -o /tmp/gitee.json -w "%{http_code}" || true)
+          if [ -z "${gitee_code}" ]; then gitee_code=000; fi
+          echo "gitee_issue_http=${gitee_code}"
+          python3 - <<'PY' || status=1
+          import json
+          try:
+              d=json.load(open('/tmp/gitee.json'))
+          except Exception as e:
+              print('gitee_parse_error='+str(e))
+              raise SystemExit(1)
+          print('gitee_issue_number='+str(d.get('number','')))
+          print('gitee_issue_url='+str(d.get('html_url','')))
+          msg=d.get('message') or d.get('error')
+          if msg:
+              print('gitee_message='+str(msg))
+          if not d.get('number'):
+              raise SystemExit(1)
+          PY
+          echo "=== MantleDB ==="
+          mantle_ns="lumen-bug-7f720b21fca3442792c81a5549520ab3"
+          m_code=$(curl -sS --max-time 90 --retry 1 --retry-delay 5 --retry-all-errors -H "X-Mantle-Key: ${MANTLE_KEY}" -o /tmp/mantle.json -w "%{http_code}" "https://mantledb.sh/v2/list/${mantle_ns}" || true)
+          if [ -z "${m_code}" ]; then m_code=000; fi
+          echo "mantle_list_http=${m_code}"
+          if [ "${m_code}" != "200" ]; then
+            echo "mantle_list=failed"
+            status=1
+          else
+            python3 - <<'PY' || status=1
+          import json
+          d=json.load(open('/tmp/mantle.json'))
+          entries=d.get('entries') or []
+          reports=[e for e in entries if str(e.get('path','')).startswith('reports/')]
+          print('mantle_entries='+str(len(entries)))
+          print('mantle_reports='+str(len(reports)))
+          if not reports:
+              raise SystemExit(1)
+          latest=sorted(reports,key=lambda e:str(e.get('updated_at','')))[-1]['path']
+          open('/tmp/latest_path','w').write(latest)
+          PY
+            latest_code=$(curl -sS --max-time 60 --retry 1 --retry-delay 5 --retry-all-errors -H "X-Mantle-Key: ${MANTLE_KEY}" -o /tmp/mantle_latest.json -w "%{http_code}" "https://mantledb.sh/v2/${mantle_ns}/$(cat /tmp/latest_path)" || true)
+            if [ -z "${latest_code}" ]; then latest_code=000; fi
+            echo "mantle_latest_http=${latest_code}"
+            if [ "${latest_code}" != "200" ]; then status=1; fi
+          fi
+          exit ${status}
